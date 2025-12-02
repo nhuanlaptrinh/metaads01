@@ -1,0 +1,470 @@
+{
+  "name": "04. Meta_Ads_Save_Ggs_Off_Camp_FN",
+  "nodes": [
+    {
+      "parameters": {
+        "url": "=https://graph.facebook.com/v24.0/act_{{ $json.ID_Ads }}/campaigns",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "id,name,status,daily_budget,insights.date_preset(maximum){spend,actions},adsets{id,name,status,daily_budget,insights.date_preset(maximum){spend,actions},ads{id,name,creative{effective_object_story_id}}}"
+            },
+            {
+              "name": "limit",
+              "value": "1000"
+            },
+            {
+              "name": "filtering",
+              "value": "=[{\"field\":\"spend\",\"operator\":\"GREATER_THAN_OR_EQUAL\",\"value\":{{ $json.Cam_Chi_Tieu_Nguong_Duoi }}},{\"field\":\"spend\",\"operator\":\"LESS_THAN_OR_EQUAL\",\"value\":{{ $json.Cam_Chi_Tieu_Nguong_Tren }}}]"
+            },
+            {
+              "name": "access_token",
+              "value": "={{ $json.access_token }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "c2dc3853-11c2-42ca-9298-5334b233dad6",
+      "name": "Lấy dữ liệu Campaign",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        -864,
+        384
+      ],
+      "notesInFlow": true,
+      "notes": "Thay YOUR_TOKEN và ID tài khoản QC"
+    },
+    {
+      "parameters": {
+        "language": "python",
+        "pythonCode": "from datetime import datetime\n\n# CẤU HÌNH\nTY_GIA = 1\nNGUONG_CPA = _('Thông Số Đầu Vào').first().json.Nguong_CPA\nCOMMENT_KEYS = ['post_comment']\nMESSAGING_KEYS = ['onsite_conversion.total_messaging_connection']\n\n# Hàm tính CPA\ndef calc_cpa(spend, actions):\n    total = sum(int(a.get('value', 0)) for a in (actions or []) if a.get('action_type') in COMMENT_KEYS + MESSAGING_KEYS)\n    return (spend * TY_GIA) / total if total > 0 else (999999 if spend > 0 else 0)\n\n# Hàm lấy insights\ndef get_insights(obj):\n    return obj.get('insights', {}).get('data', [None])[0] if obj.get('insights', {}).get('data') else None\n\n# Hàm lấy post_id\ndef get_post_id(adset):\n    ads = adset.get('ads', {}).get('data', [])\n    if not ads:\n        return 'No Post ID Found'\n    creative = ads[0].get('creative', {})\n    return creative.get('effective_object_story_id') or creative.get('object_story_id') or ads[0].get('id', 'No Post ID Found')\n\n# Khởi tạo output\ncampaigns = (items[0].json if items else {}).get('data', [])\noutput_to_sheet, output_to_scale, output_adset_turn_off, output_camp_turn_off, output_to_db = [], [], [], [], []\n\nfor camp in campaigns:\n    # 1. Tính CPA Campaign\n    insights = get_insights(camp)\n    if insights:\n        spend = float(insights.get('spend', 0) or 0)\n        cpa = calc_cpa(spend, insights.get('actions'))\n        if cpa > NGUONG_CPA and camp.get('status') == 'ACTIVE':\n            output_camp_turn_off.append({'json': {\n                'campaign_id': camp.get('id'), 'campaign_name': camp.get('name'), 'cpa': cpa,\n                'reason': f'Campaign CPA > {NGUONG_CPA}', 'timestamp': datetime.now().isoformat()\n            }})\n    \n    # 2. Xử lý AdSets\n    adsets = camp.get('adsets', {}).get('data', [])\n    if not adsets:\n        continue\n    \n    good_adsets = []\n    for adset in adsets:\n        insights = get_insights(adset)\n        if not insights:\n            continue\n            \n        spend = float(insights.get('spend', 0) or 0)\n        cpa = calc_cpa(spend, insights.get('actions'))\n        adset['calculated_cpa'] = cpa\n        \n        # CPA cao -> Tắt\n        if cpa > NGUONG_CPA and adset.get('status') == 'ACTIVE':\n            data = {\n                'adset_id': adset.get('id'), 'adset_name': adset.get('name'), 'cpa': cpa,\n                'reason': f'AdSet CPA cao > {NGUONG_CPA}', 'timestamp': datetime.now().isoformat()\n            }\n            output_adset_turn_off.append({'json': data})\n            output_to_db.append({'json': {**data, 'status_recorded': 'PAUSED_BY_AI', 'type': 'adset'}})\n        \n        # CPA tốt -> Thêm vào danh sách\n        if cpa <= NGUONG_CPA:\n            good_adsets.append(adset)\n    \n    # 3. Xử lý nhóm tốt\n    count_good = len(good_adsets)\n    \n    # CASE A: Campaign có >= n nhóm tốt -> Ghi Sheet\n    if count_good >= _('Thông Số Đầu Vào').first().json.Bao_Nhieu_Nhom_Tot:\n        for g in good_adsets:\n            output_to_sheet.append({'json': {\n                'campaign_id': camp.get('id'), 'campaign_name': camp.get('name'),\n                'adset_id': g.get('id'), 'adset_name': g.get('name'),\n                'cpa': g.get('calculated_cpa'), 'post_id': get_post_id(g),\n                'note': f'Camp ổn định ({count_good} nhóm tốt, CPA <= {NGUONG_CPA})'\n            }})\n    \n    # CASE B: Campaign có đúng 1 nhóm tốt -> Nhân bản nhóm đó & Tắt nhóm cũ\n    if count_good == 1:\n        target = good_adsets[0]\n        \n        output_to_scale.append({'json': {\n            'adset_id': target.get('id'),\n            'adset_name': target.get('name'),\n            'cpa': target.get('calculated_cpa'),\n            'campaign_name': camp.get('name'),\n            'campaign_id': camp.get('id')\n        }})\n        \n        turn_off_data = {\n            'adset_id': target.get('id'),\n            'adset_name': target.get('name'),\n            'cpa': target.get('calculated_cpa'),\n            'reason': 'Tắt nhóm gốc để Scale (Nhân bản)',\n            'timestamp': datetime.now().isoformat()\n        }\n        output_adset_turn_off.append({'json': turn_off_data})\n        output_to_db.append({'json': {**turn_off_data, 'status_recorded': 'PAUSED_BY_AI', 'type': 'adset'}})\n\nreturn {\n    'report_sheet': output_to_sheet,\n    'action_turn_off_adset': output_adset_turn_off,\n    'action_turn_off_campaign': output_camp_turn_off,\n    'action_scale': output_to_scale,\n    'save_to_db': output_to_db\n}"
+      },
+      "id": "4139c1e3-e043-44c4-95ce-ad5b16a26999",
+      "name": "Phân Loại & Xử Lý Logic",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -640,
+        384
+      ],
+      "output": [
+        "report_sheet",
+        "action_turn_off_adset",
+        "action_turn_off_campaign",
+        "action_scale",
+        "save_to_db"
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v24.0/{{ $json.json.campaign_id }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "status",
+              "value": "PAUSED"
+            },
+            {
+              "name": "access_token",
+              "value": "={{ $('Thông Số Đầu Vào').item.json.access_token }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "4f30435a-ec10-4ce4-a4a7-98993bb396c7",
+      "name": "Tắt Campaign",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        240,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "1WjBRSqrVyqQ9ETkV82rxrt8LSTcSjl-loLY1-QihSR0",
+          "mode": "list",
+          "cachedResultName": "fbads_creative IDs",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1WjBRSqrVyqQ9ETkV82rxrt8LSTcSjl-loLY1-QihSR0/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "campaign ",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1WjBRSqrVyqQ9ETkV82rxrt8LSTcSjl-loLY1-QihSR0/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "campaign_name": "={{ $json.json.campaign_name }}",
+            "ad_set_name": "={{ $json.json.adset_name }}",
+            "ads": "={{ $json.json.post_id.split('_')[1] }}",
+            "campaign_id": "={{ $json.json.campaign_id }}",
+            "ad_set_id": "={{ $json.json.adset_id }}"
+          },
+          "matchingColumns": [
+            "campaign_id"
+          ],
+          "schema": [
+            {
+              "id": "campaign_id",
+              "displayName": "campaign_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "campaign_name",
+              "displayName": "campaign_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ad_set_id",
+              "displayName": "ad_set_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ad_set_name",
+              "displayName": "ad_set_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ads",
+              "displayName": "ads",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "63ba7af1-5a59-4d45-bf5f-1cef9b77428e",
+      "name": "Ghi ID Bài QC vào Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        224,
+        128
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PbO7gIPVVwpHDzRd",
+          "name": "Google Sheets account 3"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "report_sheet",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        0,
+        128
+      ],
+      "id": "1f66e397-5816-4bc9-a718-a8c894b9cd11",
+      "name": "Split Out"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "d63935aa-6177-4b67-8e92-f74ba1031047",
+              "name": "report_sheet",
+              "value": "={{ $json.report_sheet }}",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -224,
+        128
+      ],
+      "id": "47f5bb08-2902-4622-8ce5-4637dfda5bc6",
+      "name": "Campain có nhiều nhóm tốt"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "5e152122-eba9-4119-924c-63119ec98a4e",
+              "name": "action_turn_off_campaign",
+              "value": "={{ $json.action_turn_off_campaign }}",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -208,
+        640
+      ],
+      "id": "cf996c68-1842-42d3-917a-15e94c70990d",
+      "name": "Chiến dịch cần tắt"
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "action_turn_off_campaign",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        16,
+        640
+      ],
+      "id": "7868870d-6217-444a-a245-feefd9944ad9",
+      "name": "Split Out1"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        -1312,
+        384
+      ],
+      "id": "e8974b1d-0410-4d3e-b004-ac96643c1651",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "3acae58a-6d3c-4db5-a1aa-edf9cd88181b",
+              "name": "access_token",
+              "value": "EAATostwKkxMBQKqLOPRtu9S0G1mw2e0qk6buF1ABoBN55kZCPIakYokDJI2eAWJvFzzWXYZCTZBbAAosCyp2fOTbmQHOM62Mt1TcqTiHzmk96s6x9KZBEqwFvnzZC4J2roZC3ziZAoOZAMbV4LBhnC1Ol3miZBYlfl75a47XwNgV0v6NBXnCiUQEK7hXWDPD06ypWvaCZBNQGjzSFUY87sTr9K",
+              "type": "string"
+            },
+            {
+              "id": "1dda0de4-888e-4d16-9892-0491110769e8",
+              "name": "Nguong_CPA",
+              "value": 70000,
+              "type": "number"
+            },
+            {
+              "id": "e06e933a-425d-4633-ac53-f70f7a04aec1",
+              "name": "Cam_Chi_Tieu_Nguong_Tren",
+              "value": 1000000,
+              "type": "number"
+            },
+            {
+              "id": "fa677240-82bc-4d7f-8920-075213b9bdf2",
+              "name": "Cam_Chi_Tieu_Nguong_Duoi",
+              "value": 20000,
+              "type": "number"
+            },
+            {
+              "id": "3b389a25-5c9c-4253-bb1c-63a25ebb892a",
+              "name": "ID_Ads",
+              "value": "1036361418710293",
+              "type": "string"
+            },
+            {
+              "id": "2bdfd254-b79e-461b-bc1b-70e151024d10",
+              "name": "Bao_Nhieu_Nhom_Tot",
+              "value": 1,
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -1088,
+        384
+      ],
+      "id": "783af205-9386-467b-9f1a-69e2c88c4e8f",
+      "name": "Thông Số Đầu Vào"
+    },
+    {
+      "parameters": {
+        "content": "##Các camp có chi phí/khách >Nguong_CPA thì tắt, <Nguong_CPA thì giữ nguyên",
+        "height": 336,
+        "width": 1040
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -352,
+        528
+      ],
+      "id": "8e7dbbaf-6c0d-4b8a-83e3-f863cf711e7a",
+      "name": "Sticky Note"
+    },
+    {
+      "parameters": {
+        "content": "##Chiến dịch nào có Bao_Nhieu_Nhom_Tot nhóm chi phí/khách <Nguong_CPA thì dán ID bài quảng cáo lên 1 Google sheet",
+        "height": 304,
+        "width": 1056
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -352,
+        64
+      ],
+      "id": "60160049-a8ea-4698-bfe6-d85b5fac953d",
+      "name": "Sticky Note1"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Lấy dữ liệu Campaign": {
+      "main": [
+        [
+          {
+            "node": "Phân Loại & Xử Lý Logic",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Phân Loại & Xử Lý Logic": {
+      "main": [
+        [
+          {
+            "node": "Campain có nhiều nhóm tốt",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Chiến dịch cần tắt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out": {
+      "main": [
+        [
+          {
+            "node": "Ghi ID Bài QC vào Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Campain có nhiều nhóm tốt": {
+      "main": [
+        [
+          {
+            "node": "Split Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chiến dịch cần tắt": {
+      "main": [
+        [
+          {
+            "node": "Split Out1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out1": {
+      "main": [
+        [
+          {
+            "node": "Tắt Campaign",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Thông Số Đầu Vào",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Thông Số Đầu Vào": {
+      "main": [
+        [
+          {
+            "node": "Lấy dữ liệu Campaign",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "c604b3b2-2b47-448b-80f7-57b8056ef9b0",
+  "meta": {
+    "instanceId": "8ae9064574590f4bef62fe6c8cafaae52a5a90dd40cb184103af1049753a2d5d"
+  },
+  "id": "ImFUa5dUgWixKf0b",
+  "tags": []
+}
